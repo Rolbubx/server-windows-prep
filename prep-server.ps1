@@ -1,80 +1,197 @@
 <#
-  prep-server.ps1 - one command to turn a drive into a bootable, light Linux server installer.
-
-  1. Lists your drives, you pick one
-  2. Downloads Debian netinst (minimal, ~700 MB, needs internet during install)
-  3. Writes it to the chosen drive (ERASES it)
-  4. Tells you what to do in the BIOS
+  prep-server.ps1 - one command to turn a drive into a bootable, minimal Debian server installer.
+  VERBOSE version: logs every step, every MB, and a progress bar every 5 seconds.
+  Everything is also saved to %TEMP%\prep-server.log
 
   Run (PowerShell as Administrator):
     irm https://raw.githubusercontent.com/rolbubx/server-windows-prep/main/prep-server.ps1 | iex
 #>
 
 $ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'   # much faster downloads in Windows PowerShell
-$base = 'https://cdimage.debian.org/debian-cd/current/amd64/iso-cd'
+$ProgressPreference    = 'SilentlyContinue'
+$base   = 'https://cdimage.debian.org/debian-cd/current/amd64/iso-cd'
+$logFile = Join-Path $env:TEMP 'prep-server.log'
+try { Start-Transcript -Path $logFile -Force | Out-Null } catch {}
+$global:total = [Diagnostics.Stopwatch]::StartNew()
 
-# --- 1. Pick the drive (system disk is never listed) ---
-$sysDisk = (Get-Partition -DriveLetter ($env:SystemDrive[0])).DiskNumber
-$disks = Get-Disk | Where-Object { $_.Number -ne $sysDisk }
-if (-not $disks) { throw 'No other drive found. Plug in the drive you want to use.' }
-
-Write-Host "`nAvailable drives:`n"
-$disks | ForEach-Object {
-    '{0}) {1}  -  {2:N1} GB  ({3})' -f $_.Number, $_.FriendlyName, ($_.Size / 1GB), $_.BusType
-}
-$n = [int](Read-Host "`nDrive number")
-$disk = $disks | Where-Object Number -eq $n
-if (-not $disk) { throw 'Invalid choice.' }
-
-Write-Host "`nEVERYTHING on '$($disk.FriendlyName)' will be erased." -ForegroundColor Red
-if ((Read-Host "Type YES to continue") -ne 'YES') { return }
-
-# --- 2. Download the latest Debian netinst ISO ---
-$sums = (New-Object Net.WebClient).DownloadString("$base/SHA256SUMS")
-$iso = [regex]::Match($sums, '(?m)^\S+\s+(debian-[\d.]+-amd64-netinst\.iso)\s*$').Groups[1].Value
-if (-not $iso) { throw 'Could not find the Debian ISO.' }
-$path = Join-Path $env:TEMP $iso
-if (-not (Test-Path $path)) {
-    Write-Host "Downloading $iso (~700 MB, a few minutes)..."
-    Start-BitsTransfer -Source "$base/$iso" -Destination $path -DisplayName 'Debian ISO'
+function Log($msg, $color = 'Gray') {
+    Write-Host ('[{0}] {1}' -f (Get-Date -Format 'HH:mm:ss'), $msg) -ForegroundColor $color
 }
 
-# --- 3. Write it raw to the drive ---
-Write-Host 'Preparing the drive...'
-Clear-Disk -Number $n -RemoveData -RemoveOEM -Confirm:$false
+function Show-Bar($done, $size, $label, $t) {
+    $pct   = [int]([math]::Floor($done * 100 / $size))
+    $fill  = [int]([math]::Floor($pct / 5))
+    $bar   = ('#' * $fill) + ('-' * (20 - $fill))
+    $secs  = [math]::Max($t.Elapsed.TotalSeconds, 0.001)
+    $speed = ($done / 1MB) / $secs
+    $eta   = if ($speed -gt 0) { [int](($size - $done) / 1MB / $speed) } else { 0 }
+    Log ('{0} [{1}] {2}%  {3:N1}/{4:N1} MB  {5:N1} MB/s  ETA {6}s' -f $label, $bar, $pct, ($done / 1MB), ($size / 1MB), $speed, $eta) 'Cyan'
+}
 
-Add-Type -TypeDefinition @'
+# Copies $in -> $out, logs every MB, shows a bar every 5 s. $pad = pad last block to 4096 (raw disk).
+function Copy-Logged($in, $out, [long]$size, $label, [bool]$pad = $false) {
+    $buf = New-Object byte[] (1MB)
+    $t = [Diagnostics.Stopwatch]::StartNew()
+    [long]$done = 0; [long]$mb = 0; $lastBar = 0
+    while ($true) {
+        $r = 0
+        while ($r -lt $buf.Length) {                       # fill the whole buffer (or hit the end)
+            $n = $in.Read($buf, $r, $buf.Length - $r)
+            if ($n -le 0) { break }
+            $r += $n
+        }
+        if ($r -le 0) { break }
+        $len = $r
+        if ($pad -and ($r % 4096) -ne 0) {
+            $len = [int]([math]::Ceiling($r / 4096) * 4096)
+            [Array]::Clear($buf, $r, $len - $r)
+            Log "Last block padded from $r to $len bytes"
+        }
+        $out.Write($buf, 0, $len)
+        $done += $r
+        while ($done -ge (($mb + 1) * 1MB)) {
+            $mb++
+            Log ('{0}: {1} MB / {2:N0} MB' -f $label, $mb, ($size / 1MB))
+        }
+        if (($t.Elapsed.TotalSeconds - $lastBar) -ge 5) {
+            $lastBar = $t.Elapsed.TotalSeconds
+            Show-Bar $done $size $label $t
+        }
+    }
+    $out.Flush()
+    Show-Bar $done $size $label $t
+    Log ('{0}: finished, {1:N0} bytes in {2:N1}s' -f $label, $done, $t.Elapsed.TotalSeconds) 'Green'
+}
+
+try {
+    # ---------- 0. Environment ----------
+    Log '=== prep-server (verbose) ===' 'Yellow'
+    Log "Log file: $logFile"
+    Log "PowerShell $($PSVersionTable.PSVersion) | $([Environment]::OSVersion.VersionString) | user $env:USERNAME"
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    Log "Running as administrator: $isAdmin"
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    Log 'TLS 1.2 enabled'
+
+    # ---------- 1. Pick the drive ----------
+    Log '--- Step 1/5: choose the drive ---' 'Yellow'
+    $sysDisk = (Get-Partition -DriveLetter ($env:SystemDrive[0])).DiskNumber
+    Log "Windows is on disk $sysDisk (it will never be offered)"
+    $all = Get-Disk
+    foreach ($d in $all) {
+        Log ('Found disk {0}: {1} | {2:N2} GB | bus {3} | {4} | status {5}' -f $d.Number, $d.FriendlyName, ($d.Size / 1GB), $d.BusType, $d.PartitionStyle, $d.OperationalStatus)
+    }
+    $disks = $all | Where-Object { $_.Number -ne $sysDisk }
+    if (-not $disks) { throw 'No other drive found. Plug in the drive you want to use.' }
+
+    Write-Host "`nAvailable drives:`n"
+    $disks | ForEach-Object { '{0}) {1}  -  {2:N1} GB  ({3})' -f $_.Number, $_.FriendlyName, ($_.Size / 1GB), $_.BusType }
+    $n = [int](Read-Host "`nDrive number")
+    $disk = $disks | Where-Object Number -eq $n
+    if (-not $disk) { throw 'Invalid choice.' }
+    Log "You chose disk $n ($($disk.FriendlyName))"
+
+    Write-Host "`nEVERYTHING on '$($disk.FriendlyName)' will be erased." -ForegroundColor Red
+    if ((Read-Host 'Type YES to continue') -ne 'YES') { Log 'Cancelled by user.'; return }
+
+    # ---------- 2. Find + download the ISO ----------
+    Log '--- Step 2/5: find the latest Debian netinst ISO ---' 'Yellow'
+    Log "Reading $base/SHA256SUMS"
+    $sums = (New-Object Net.WebClient).DownloadString("$base/SHA256SUMS")
+    Log "SHA256SUMS: $($sums.Length) characters"
+    $m = [regex]::Match($sums, '(?m)^(\S+)\s+(debian-[\d.]+-amd64-netinst\.iso)\s*$')
+    if (-not $m.Success) { throw 'Could not find the Debian ISO in SHA256SUMS.' }
+    $expected = $m.Groups[1].Value.ToUpper()
+    $iso      = $m.Groups[2].Value
+    $path     = Join-Path $env:TEMP $iso
+    Log "ISO: $iso"
+    Log "Expected SHA256: $expected"
+    Log "Local path: $path"
+
+    $need = $true
+    if (Test-Path $path) {
+        Log 'File already exists, checking its hash...'
+        $have = (Get-FileHash $path -Algorithm SHA256).Hash.ToUpper()
+        Log "Local SHA256:   $have"
+        if ($have -eq $expected) { Log 'Hash matches, no need to download again.' 'Green'; $need = $false }
+        else { Log 'Hash differs, downloading again.' 'Yellow'; Remove-Item $path -Force }
+    }
+    if ($need) {
+        $url = "$base/$iso"
+        Log "GET $url"
+        $req  = [Net.HttpWebRequest]::Create($url)
+        $resp = $req.GetResponse()
+        Log ("HTTP {0} {1} | {2:N0} bytes | {3}" -f [int]$resp.StatusCode, $resp.StatusDescription, $resp.ContentLength, $resp.ContentType)
+        $in  = $resp.GetResponseStream()
+        $out = [IO.File]::Create($path)
+        try { Copy-Logged $in $out $resp.ContentLength 'Download' } finally { $out.Close(); $in.Close(); $resp.Close() }
+
+        Log 'Verifying SHA256 of the download...'
+        $have = (Get-FileHash $path -Algorithm SHA256).Hash.ToUpper()
+        Log "Local SHA256:   $have"
+        if ($have -ne $expected) { throw 'Downloaded file is corrupted (hash mismatch). Run the command again.' }
+        Log 'SHA256 OK' 'Green'
+    }
+    $isoSize = (Get-Item $path).Length
+    Log ('ISO size: {0:N0} bytes ({1:N1} MB)' -f $isoSize, ($isoSize / 1MB))
+    if ($isoSize -gt $disk.Size) { throw 'The drive is too small for this ISO.' }
+
+    # ---------- 3. Wipe the drive ----------
+    Log '--- Step 3/5: wipe the drive ---' 'Yellow'
+    Log 'Current partitions on the drive:'
+    Get-Partition -DiskNumber $n -ErrorAction SilentlyContinue | Format-Table -AutoSize | Out-String | Write-Host
+    Log "Clear-Disk -Number $n -RemoveData -RemoveOEM"
+    Clear-Disk -Number $n -RemoveData -RemoveOEM -Confirm:$false
+    $after = Get-Disk -Number $n
+    Log "Disk cleared. PartitionStyle now: $($after.PartitionStyle), status: $($after.OperationalStatus)" 'Green'
+
+    # ---------- 4. Write the ISO ----------
+    Log '--- Step 4/5: write the ISO to the drive (do not unplug!) ---' 'Yellow'
+    if (-not ('RawDisk' -as [type])) {
+        Add-Type -TypeDefinition @'
 using System; using System.IO; using Microsoft.Win32.SafeHandles; using System.Runtime.InteropServices;
 public static class RawDisk {
   [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
   static extern SafeFileHandle CreateFile(string f, uint a, uint s, IntPtr sa, uint d, uint fl, IntPtr t);
-  public static void Write(string iso, int disk) {
-    var h = CreateFile(@"\\.\PhysicalDrive" + disk, 0x40000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
-    if (h.IsInvalid) throw new IOException("Cannot open drive (code " + Marshal.GetLastWin32Error() + ")");
-    using (var o = new FileStream(h, FileAccess.Write, 4096))
-    using (var i = File.OpenRead(iso)) {
-      var buf = new byte[1024 * 1024]; int r;
-      while ((r = i.Read(buf, 0, buf.Length)) > 0) {
-        int len = (r + 4095) / 4096 * 4096;            // pad last block to sector size
-        if (len > r) Array.Clear(buf, r, len - r);
-        o.Write(buf, 0, len);
-        Console.Write("\r" + (i.Position * 100 / i.Length) + "%   ");
-      }
-      o.Flush();
-    }
+  public static FileStream Open(int disk, bool write) {
+    uint access = write ? 0x40000000u : 0x80000000u;
+    var h = CreateFile(@"\\.\PhysicalDrive" + disk, access, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+    if (h.IsInvalid) throw new IOException("Cannot open PhysicalDrive" + disk + " (Win32 error " + Marshal.GetLastWin32Error() + ")");
+    return new FileStream(h, write ? FileAccess.Write : FileAccess.Read, 4096);
   }
 }
 '@
-Write-Host 'Writing... (a few minutes, do not unplug)'
-[RawDisk]::Write($path, $n)
-Write-Host ''
+        Log 'Raw disk helper compiled'
+    }
+    Log "Opening \\.\PhysicalDrive$n for writing"
+    $raw = [RawDisk]::Open($n, $true)
+    $src = [IO.File]::OpenRead($path)
+    try { Copy-Logged $src $raw $isoSize 'Write' $true } finally { $src.Close(); $raw.Close() }
+    Log 'Drive handle closed, data flushed.' 'Green'
 
-# --- 4. Next steps ---
-Write-Host "`nDone! The drive is now a bootable Linux installer." -ForegroundColor Green
-Write-Host @'
+    # ---------- 5. Verify ----------
+    Log '--- Step 5/5: verify what was written ---' 'Yellow'
+    $check = 8MB
+    $a = New-Object byte[] $check
+    $f = [IO.File]::OpenRead($path); $got = 0
+    while ($got -lt $check) { $k = $f.Read($a, $got, $check - $got); if ($k -le 0) { break }; $got += $k }
+    $f.Close()
+    $b = New-Object byte[] $check
+    $rd = [RawDisk]::Open($n, $false)
+    $got2 = 0
+    while ($got2 -lt $check) { $k = $rd.Read($b, $got2, $check - $got2); if ($k -le 0) { break }; $got2 += $k }
+    $rd.Close()
+    Log "Compared the first $([int]($got / 1MB)) MB (file) with $([int]($got2 / 1MB)) MB (drive)"
+    $same = ($got -eq $got2)
+    if ($same) { for ($i = 0; $i -lt $got; $i++) { if ($a[$i] -ne $b[$i]) { $same = $false; Log "Difference at byte $i" 'Red'; break } } }
+    if (-not $same) { throw 'Verification failed: the drive does not match the ISO. Try again or use another USB stick.' }
+    Log 'Verification OK: the drive matches the ISO.' 'Green'
+    try { Update-HostStorageCache; Log 'Storage cache refreshed' } catch { Log "Storage cache refresh skipped: $_" }
 
-Next:
+    Log ('=== DONE in {0:N0}s ===' -f $global:total.Elapsed.TotalSeconds) 'Green'
+    Write-Host @'
+
+The drive is now a bootable Debian installer. Next:
   1. Leave the drive plugged in and reboot the machine
   2. Press the BIOS / boot menu key while it starts (F2, F12, Del or Esc)
   3. Boot from this drive (disable Secure Boot if it refuses)
@@ -83,9 +200,18 @@ Next:
      "SSH server" + "standard system utilities" (that's the minimal setup)
   6. Reboot and remove the drive.
 '@
+    Log "Full log saved in $logFile"
+    try { Stop-Transcript | Out-Null } catch {}
 
-Write-Host 'Press E to restart straight into the BIOS, any other key to exit.' -ForegroundColor Yellow
-if ($Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown').Character -in 'e', 'E') {
-    Write-Host "`nRestarting into the BIOS..."
-    shutdown /r /fw /t 3
+    Write-Host 'Press E to restart straight into the BIOS, any other key to exit.' -ForegroundColor Yellow
+    if ($Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown').Character -in 'e', 'E') {
+        Write-Host "`nRestarting into the BIOS..."
+        shutdown /r /fw /t 3
+    }
+}
+catch {
+    Log "ERROR: $($_.Exception.Message)" 'Red'
+    Log "At: $($_.InvocationInfo.PositionMessage)" 'Red'
+    Log "Full log saved in $logFile" 'Red'
+    try { Stop-Transcript | Out-Null } catch {}
 }
