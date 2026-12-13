@@ -1,4 +1,3 @@
-#Requires -RunAsAdministrator
 <#
   prep-server.ps1 - one command to turn a drive into a bootable, light Linux server installer.
 
@@ -7,10 +6,14 @@
   3. Writes it to the chosen drive (ERASES it)
   4. Tells you what to do in the BIOS
 
-  Run:  powershell -ExecutionPolicy Bypass -File .\prep-server.ps1
+  Run (PowerShell as Administrator):
+    irm https://raw.githubusercontent.com/rolbubx/server-windows-prep/main/prep-server.ps1 | iex
 #>
 
 $ErrorActionPreference = 'Stop'
+if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrator')) {
+    throw 'Run PowerShell as Administrator.'
+}
 $base = 'https://cdimage.debian.org/debian-cd/current/amd64/iso-cd'
 
 # --- 1. Pick the drive (system disk is never listed) ---
