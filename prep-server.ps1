@@ -79,3 +79,9 @@ Next:
      and install to the disk you want ("sys" mode).
   5. Reboot and remove the drive.
 '@
+
+Write-Host 'Press E to restart straight into the BIOS, any other key to exit.' -ForegroundColor Yellow
+if ($Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown').Character -in 'e', 'E') {
+    Write-Host "`nRestarting into the BIOS..."
+    shutdown /r /fw /t 3
+}
