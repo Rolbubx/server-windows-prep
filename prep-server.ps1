@@ -3,7 +3,7 @@
   prep-server.ps1 - one command to turn a drive into a bootable, light Linux server installer.
 
   1. Lists your drives, you pick one
-  2. Downloads Alpine Linux (tiny, ~250 MB, great for servers)
+  2. Downloads Debian netinst (minimal, ~700 MB, needs internet during install)
   3. Writes it to the chosen drive (ERASES it)
   4. Tells you what to do in the BIOS
 
@@ -11,7 +11,7 @@
 #>
 
 $ErrorActionPreference = 'Stop'
-$base = 'https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64'
+$base = 'https://cdimage.debian.org/debian-cd/current/amd64/iso-cd'
 
 # --- 1. Pick the drive (system disk is never listed) ---
 $sysDisk = (Get-Partition -DriveLetter ($env:SystemDrive[0])).DiskNumber
@@ -29,10 +29,10 @@ if (-not $disk) { throw 'Invalid choice.' }
 Write-Host "`nEVERYTHING on '$($disk.FriendlyName)' will be erased." -ForegroundColor Red
 if ((Read-Host "Type YES to continue") -ne 'YES') { return }
 
-# --- 2. Download the latest Alpine ISO ---
-$yaml = (Invoke-WebRequest "$base/latest-releases.yaml" -UseBasicParsing).Content
-$iso = [regex]::Match($yaml, 'alpine-standard-[\d.]+-x86_64\.iso').Value
-if (-not $iso) { throw 'Could not find the Alpine ISO.' }
+# --- 2. Download the latest Debian netinst ISO ---
+$sums = (Invoke-WebRequest "$base/SHA256SUMS" -UseBasicParsing).Content
+$iso = [regex]::Match($sums, 'debian-[\d.]+-amd64-netinst\.iso').Value
+if (-not $iso) { throw 'Could not find the Debian ISO.' }
 $path = Join-Path $env:TEMP $iso
 if (-not (Test-Path $path)) {
     Write-Host "Downloading $iso ..."
@@ -75,9 +75,10 @@ Next:
   1. Leave the drive plugged in and reboot the machine
   2. Press the BIOS / boot menu key while it starts (F2, F12, Del or Esc)
   3. Boot from this drive (disable Secure Boot if it refuses)
-  4. Log in as "root" (no password), then run:  setup-alpine
-     and install to the disk you want ("sys" mode).
-  5. Reboot and remove the drive.
+  4. Choose "Install" (text mode), plug in an ethernet cable
+  5. When asked for software, untick the desktop and keep only
+     "SSH server" + "standard system utilities" (that's the minimal setup)
+  6. Reboot and remove the drive.
 '@
 
 Write-Host 'Press E to restart straight into the BIOS, any other key to exit.' -ForegroundColor Yellow
