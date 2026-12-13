@@ -11,6 +11,7 @@
 #>
 
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'   # much faster downloads in Windows PowerShell
 $base = 'https://cdimage.debian.org/debian-cd/current/amd64/iso-cd'
 
 # --- 1. Pick the drive (system disk is never listed) ---
@@ -30,8 +31,8 @@ Write-Host "`nEVERYTHING on '$($disk.FriendlyName)' will be erased." -Foreground
 if ((Read-Host "Type YES to continue") -ne 'YES') { return }
 
 # --- 2. Download the latest Debian netinst ISO ---
-$sums = (Invoke-WebRequest "$base/SHA256SUMS" -UseBasicParsing).Content
-$iso = [regex]::Match($sums, 'debian-[\d.]+-amd64-netinst\.iso').Value
+$sums = (New-Object Net.WebClient).DownloadString("$base/SHA256SUMS")
+$iso = [regex]::Match($sums, '(?m)^\S+\s+(debian-[\d.]+-amd64-netinst\.iso)\s*$').Groups[1].Value
 if (-not $iso) { throw 'Could not find the Debian ISO.' }
 $path = Join-Path $env:TEMP $iso
 if (-not (Test-Path $path)) {
