@@ -36,8 +36,8 @@ $iso = [regex]::Match($sums, '(?m)^\S+\s+(debian-[\d.]+-amd64-netinst\.iso)\s*$'
 if (-not $iso) { throw 'Could not find the Debian ISO.' }
 $path = Join-Path $env:TEMP $iso
 if (-not (Test-Path $path)) {
-    Write-Host "Downloading $iso ..."
-    Invoke-WebRequest "$base/$iso" -OutFile $path -UseBasicParsing
+    Write-Host "Downloading $iso (~700 MB, a few minutes)..."
+    Start-BitsTransfer -Source "$base/$iso" -Destination $path -DisplayName 'Debian ISO'
 }
 
 # --- 3. Write it raw to the drive ---
@@ -59,6 +59,7 @@ public static class RawDisk {
         int len = (r + 4095) / 4096 * 4096;            // pad last block to sector size
         if (len > r) Array.Clear(buf, r, len - r);
         o.Write(buf, 0, len);
+        Console.Write("\r" + (i.Position * 100 / i.Length) + "%   ");
       }
       o.Flush();
     }
@@ -67,6 +68,7 @@ public static class RawDisk {
 '@
 Write-Host 'Writing... (a few minutes, do not unplug)'
 [RawDisk]::Write($path, $n)
+Write-Host ''
 
 # --- 4. Next steps ---
 Write-Host "`nDone! The drive is now a bootable Linux installer." -ForegroundColor Green
