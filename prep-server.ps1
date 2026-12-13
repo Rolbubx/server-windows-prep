@@ -18,21 +18,21 @@ function Log($msg, $color = 'Gray') {
     Write-Host ('[{0}] {1}' -f (Get-Date -Format 'HH:mm:ss'), $msg) -ForegroundColor $color
 }
 
-function Show-Bar($done, $size, $label, $t) {
+function Show-Bar($done, $size, $label, $t, $start = 0) {
     $pct   = [int]([math]::Floor($done * 100 / $size))
     $fill  = [int]([math]::Floor($pct / 5))
     $bar   = ('#' * $fill) + ('-' * (20 - $fill))
     $secs  = [math]::Max($t.Elapsed.TotalSeconds, 0.001)
-    $speed = ($done / 1MB) / $secs
+    $speed = (($done - $start) / 1MB) / $secs
     $eta   = if ($speed -gt 0) { [int](($size - $done) / 1MB / $speed) } else { 0 }
     Log ('{0} [{1}] {2}%  {3:N1}/{4:N1} MB  {5:N1} MB/s  ETA {6}s' -f $label, $bar, $pct, ($done / 1MB), ($size / 1MB), $speed, $eta) 'Cyan'
 }
 
 # Copies $in -> $out, logs every MB, shows a bar every 5 s. $pad = pad last block to 4096 (raw disk).
-function Copy-Logged($in, $out, [long]$size, $label, [bool]$pad = $false) {
+function Copy-Logged($in, $out, [long]$size, $label, [bool]$pad = $false, [long]$start = 0) {
     $buf = New-Object byte[] (1MB)
     $t = [Diagnostics.Stopwatch]::StartNew()
-    [long]$done = 0; [long]$mb = 0; $lastBar = 0
+    [long]$done = $start; [long]$mb = [long][math]::Floor($start / 1MB); $lastBar = 0
     while ($true) {
         $r = 0
         while ($r -lt $buf.Length) {                       # fill the whole buffer (or hit the end)
@@ -55,12 +55,47 @@ function Copy-Logged($in, $out, [long]$size, $label, [bool]$pad = $false) {
         }
         if (($t.Elapsed.TotalSeconds - $lastBar) -ge 5) {
             $lastBar = $t.Elapsed.TotalSeconds
-            Show-Bar $done $size $label $t
+            Show-Bar $done $size $label $t $start
         }
     }
     $out.Flush()
-    Show-Bar $done $size $label $t
+    Show-Bar $done $size $label $t $start
     Log ('{0}: finished, {1:N0} bytes in {2:N1}s' -f $label, $done, $t.Elapsed.TotalSeconds) 'Green'
+}
+
+# Download with automatic retry + resume (connections can drop on long downloads).
+function Download-Resume($url, $path) {
+    $head = [Net.HttpWebRequest]::Create($url); $head.Method = 'HEAD'
+    $hr = $head.GetResponse(); $total = $hr.ContentLength; $hr.Close()
+    Log ('Remote file size: {0:N0} bytes ({1:N1} MB)' -f $total, ($total / 1MB))
+    $attempt = 0
+    while ($true) {
+        $have = if (Test-Path $path) { (Get-Item $path).Length } else { 0 }
+        if ($have -ge $total) { break }
+        $attempt++
+        if ($attempt -gt 30) { throw 'Download failed too many times. Check your internet connection.' }
+        try {
+            Log "Download attempt $attempt - starting at byte $have"
+            $req = [Net.HttpWebRequest]::Create($url)
+            $req.Timeout = 30000; $req.ReadWriteTimeout = 30000
+            if ($have -gt 0) { $req.AddRange([long]$have) }
+            $resp = $req.GetResponse()
+            $code = [int]$resp.StatusCode
+            Log ("HTTP {0} {1} | {2:N0} bytes to receive | {3}" -f $code, $resp.StatusDescription, $resp.ContentLength, $resp.ContentType)
+            if ($have -gt 0 -and $code -ne 206) { Log 'Server ignored resume, restarting from zero' 'Yellow'; $have = 0 }
+            $mode = if ($have -gt 0) { 'Append' } else { 'Create' }
+            $in  = $resp.GetResponseStream()
+            $out = [IO.File]::Open($path, $mode, 'Write')
+            try { Copy-Logged $in $out $total 'Download' $false $have }
+            finally { $out.Close(); $in.Close(); $resp.Close() }
+        }
+        catch {
+            Log "Connection problem: $($_.Exception.Message)" 'Yellow'
+            Log 'Retrying in 3 seconds (the download will resume where it stopped)...' 'Yellow'
+            Start-Sleep -Seconds 3
+        }
+    }
+    Log 'Download complete.' 'Green'
 }
 
 try {
@@ -117,14 +152,7 @@ try {
         else { Log 'Hash differs, downloading again.' 'Yellow'; Remove-Item $path -Force }
     }
     if ($need) {
-        $url = "$base/$iso"
-        Log "GET $url"
-        $req  = [Net.HttpWebRequest]::Create($url)
-        $resp = $req.GetResponse()
-        Log ("HTTP {0} {1} | {2:N0} bytes | {3}" -f [int]$resp.StatusCode, $resp.StatusDescription, $resp.ContentLength, $resp.ContentType)
-        $in  = $resp.GetResponseStream()
-        $out = [IO.File]::Create($path)
-        try { Copy-Logged $in $out $resp.ContentLength 'Download' } finally { $out.Close(); $in.Close(); $resp.Close() }
+        Download-Resume "$base/$iso" $path
 
         Log 'Verifying SHA256 of the download...'
         $have = (Get-FileHash $path -Algorithm SHA256).Hash.ToUpper()
